@@ -278,8 +278,11 @@ void ZLIB_INTERNAL _tr_stored_block OF((deflate_state *s, char FAR *buf,
  */
 
 #define l_code(length) \
-   ((length) <= BASE_MATCH ? length_code[length] : 28)
-/* last length code is common (28) for 259-65536 */
+   ((length) <= BASE_MATCH-MIN_MATCH ? length_code[length] : 28)
+/* Mapping from a match length to a length code. length is the match
+ * length - MIN_MATCH, and length_code[] has BASE_MATCH-MIN_MATCH+1 entries.
+ * The last length code (28) is common for match lengths 259 and above.
+ */
 
 #ifndef ZLIB_DEBUG
 #if defined(GEN_TREES_H) || !defined(STDC)

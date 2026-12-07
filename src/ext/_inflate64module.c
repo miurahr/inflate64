@@ -310,29 +310,30 @@ Deflater_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
     return (PyObject*)self;
 }
 
+/* Release the members shared by Deflater and Inflater. */
+static void
+compobject_clear(compobject *self)
+{
+    Py_CLEAR(self->unused_data);
+    Py_CLEAR(self->unconsumed_tail);
+    Py_CLEAR(self->zdict);
+    if (self->lock) {
+        PyThread_free_lock(self->lock);
+        self->lock = NULL;
+    }
+}
+
 static void
 Deflater_dealloc(compobject *self)
 {
-    if (self->lock) {
-        PyThread_free_lock(self->lock);
-    }
     if (self->is_initialised) {
-        int err = deflate9End(&self->zst);
-        switch (err) {
-            case Z_OK:
-                break;
-            case Z_DATA_ERROR:
-                PyErr_SetString(PyExc_IOError,
-                                "The stream was freed prematurely (some input or output was discarded).");
-                break;
-            case Z_STREAM_ERROR:
-                PyErr_SetString(PyExc_IOError, "The stream state was inconsistent.");
-                break;
-            default:
-                PyErr_BadInternalCall();
-                break;
-        }
+        /* A destructor must not set an exception. deflate9End() returns
+           Z_DATA_ERROR when the stream is dropped without flush(), which
+           is a normal way to discard a Deflater; the state is freed anyway. */
+        (void)deflate9End(&self->zst);
+        self->is_initialised = 0;
     }
+    compobject_clear(self);
     PyTypeObject *tp = Py_TYPE(self);
     tp->tp_free((PyObject*)self);
     Py_DECREF(tp);
@@ -353,11 +354,10 @@ Deflater_init(compobject *self, PyObject *args, PyObject *kwargs)
     self->zst.zalloc = zlib_alloc;
     self->zst.zfree = zlib_free;
 
-    self->is_initialised = 1;
-
     int err = deflate9Init2(&self->zst);
     switch (err) {
         case Z_OK:
+            self->is_initialised = 1;
             goto success;
         case Z_MEM_ERROR:
             PyErr_NoMemory();
@@ -417,6 +417,7 @@ Deflater_deflate(compobject *self, PyObject *args, PyObject *kwargs) {
             Py_END_ALLOW_THREADS
 
             if (err == Z_STREAM_ERROR) {
+                PyErr_Format(PyExc_RuntimeError, "deflater9 return an unexpected return code %d\n", err);
                 goto error;
             }
 
@@ -435,6 +436,7 @@ error:
     RetVal = NULL;
  success:
     RELEASE_LOCK(self);
+    PyBuffer_Release(&data);
     return RetVal;
 }
 
@@ -530,20 +532,12 @@ Inflater_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
 
 static void
 Inflater_dealloc(compobject *self) {
-    if (self->lock) {
-        PyThread_free_lock(self->lock);
+    if (self->is_initialised) {
+        /* A destructor must not set an exception. */
+        (void)inflate9End(&self->zst);
+        self->is_initialised = 0;
     }
-
-    int err = inflate9End(&self->zst);
-    switch (err) {
-        case Z_OK:
-            break;
-        case Z_STREAM_ERROR:
-        default:
-            PyErr_BadInternalCall();
-            break;
-    }
-
+    compobject_clear(self);
     PyTypeObject *tp = Py_TYPE(self);
     tp->tp_free((PyObject*)self);
     Py_DECREF(tp);
@@ -608,10 +602,15 @@ Inflater_inflate(compobject *self,  PyObject *args, PyObject *kwargs) {
 
     if (max_length < 0) {
         PyErr_SetString(PyExc_ValueError, "max_length must be non-negative");
+        PyBuffer_Release(&data);
         return NULL;
     } else if (max_length == 0) {
         max_length = -1;
     }
+
+    /* Take the lock before touching self->zst. Every path below ends with
+       RELEASE_LOCK, so it must be held even if the first allocation fails. */
+    ACQUIRE_LOCK(self);
 
     self->zst.next_in = data.buf;
     ibuflen = data.len;
@@ -619,8 +618,6 @@ Inflater_inflate(compobject *self,  PyObject *args, PyObject *kwargs) {
     if (OutputBuffer_InitAndGrow(&buffer, max_length, &self->zst.next_out, &self->zst.avail_out) < 0) {
         goto abort;
     }
-
-    ACQUIRE_LOCK(self);
 
     do {
         arrange_input_buffer(&self->zst, &ibuflen);
@@ -673,6 +670,7 @@ save:
     RetVal = NULL;
  success:
     RELEASE_LOCK(self);
+    PyBuffer_Release(&data);
     return RetVal;
 }
 
@@ -750,6 +748,7 @@ static int
 _inflate64_traverse(PyObject *module, visitproc visit, void *arg)
 {
     Py_VISIT(static_state.Inflate64Error);
+    Py_VISIT(static_state.Deflate64_type);
     Py_VISIT(static_state.Inflate64_type);
     return 0;
 }
@@ -758,6 +757,7 @@ static int
 _inflate64_clear(PyObject *module)
 {
     Py_CLEAR(static_state.Inflate64Error);
+    Py_CLEAR(static_state.Deflate64_type);
     Py_CLEAR(static_state.Inflate64_type);
     return 0;
 }
@@ -806,7 +806,7 @@ PyInit__inflate64(void) {
     if (add_type_to_module(module,
                            "Deflater",
                            &Deflater_type_spec,
-                           &static_state.Inflate64_type) < 0) {
+                           &static_state.Deflate64_type) < 0) {
         goto error;
     }
     if (add_type_to_module(module,

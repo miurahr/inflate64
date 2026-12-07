@@ -182,8 +182,10 @@ typedef struct
     PyObject *unconsumed_tail;
     char eof;
     int is_initialised;
+    int has_been_initialised;
     PyObject *zdict;
     PyThread_type_lock lock;
+    PyThread_type_lock eof_lock;
 } compobject;
 
 typedef struct {
@@ -192,36 +194,99 @@ typedef struct {
     PyObject *Inflate64Error;
 } _inflate64_state;
 
-static _inflate64_state static_state;
+static inline _inflate64_state *
+get_inflate64_state(PyObject *module)
+{
+    return (_inflate64_state *)PyModule_GetState(module);
+}
 
 static compobject *
 newcompobject(PyTypeObject *type)
 {
     compobject *self;
+    PyObject *unused_data;
+    PyObject *unconsumed_tail;
+    PyThread_type_lock lock;
+    PyThread_type_lock eof_lock;
+
+    unused_data = PyBytes_FromStringAndSize("", 0);
+    if (unused_data == NULL) {
+        return NULL;
+    }
+    unconsumed_tail = PyBytes_FromStringAndSize("", 0);
+    if (unconsumed_tail == NULL) {
+        Py_DECREF(unused_data);
+        return NULL;
+    }
+    lock = PyThread_allocate_lock();
+    if (lock == NULL) {
+        Py_DECREF(unused_data);
+        Py_DECREF(unconsumed_tail);
+        PyErr_SetString(PyExc_MemoryError, "Unable to allocate lock");
+        return NULL;
+    }
+    eof_lock = PyThread_allocate_lock();
+    if (eof_lock == NULL) {
+        PyThread_free_lock(lock);
+        Py_DECREF(unused_data);
+        Py_DECREF(unconsumed_tail);
+        PyErr_SetString(PyExc_MemoryError, "Unable to allocate lock");
+        return NULL;
+    }
+
     self = (compobject *)type->tp_alloc(type, 0);
     if (self == NULL) {
+        PyThread_free_lock(eof_lock);
+        PyThread_free_lock(lock);
+        Py_DECREF(unused_data);
+        Py_DECREF(unconsumed_tail);
         return NULL;
     }
     self->eof = 0;
     self->is_initialised = 0;
+    self->has_been_initialised = 0;
     self->zdict = NULL;
-    self->unused_data = PyBytes_FromStringAndSize("", 0);
-    if (self->unused_data == NULL) {
-        Py_DECREF(self);
-        return NULL;
-    }
-    self->unconsumed_tail = PyBytes_FromStringAndSize("", 0);
-    if (self->unconsumed_tail == NULL) {
-        Py_DECREF(self);
-        return NULL;
-    }
-    self->lock = PyThread_allocate_lock();
-    if (self->lock == NULL) {
-        Py_DECREF(self);
-        PyErr_SetString(PyExc_MemoryError, "Unable to allocate lock");
-        return NULL;
-    }
+    self->unused_data = unused_data;
+    self->unconsumed_tail = unconsumed_tail;
+    self->lock = lock;
+    self->eof_lock = eof_lock;
     return self;
+}
+
+static inline int
+compobject_has_been_initialised(compobject *self)
+{
+    int value;
+    PyThread_acquire_lock(self->eof_lock, 1);
+    value = self->has_been_initialised;
+    PyThread_release_lock(self->eof_lock);
+    return value;
+}
+
+static inline void
+compobject_mark_initialised(compobject *self)
+{
+    PyThread_acquire_lock(self->eof_lock, 1);
+    self->has_been_initialised = 1;
+    PyThread_release_lock(self->eof_lock);
+}
+
+static inline void
+compobject_set_eof(compobject *self, char value)
+{
+    PyThread_acquire_lock(self->eof_lock, 1);
+    self->eof = value;
+    PyThread_release_lock(self->eof_lock);
+}
+
+static int
+compobject_traverse(compobject *self, visitproc visit, void *arg)
+{
+    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(self->unused_data);
+    Py_VISIT(self->unconsumed_tail);
+    Py_VISIT(self->zdict);
+    return 0;
 }
 
 #define ACQUIRE_LOCK(obj) do {                    \
@@ -313,25 +378,23 @@ Deflater_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
 static void
 Deflater_dealloc(compobject *self)
 {
+    PyObject_GC_UnTrack(self);
+    if (self->is_initialised) {
+        /* Discarding an unflushed stream (Z_DATA_ERROR) is normal cleanup;
+           tp_dealloc must not clobber or raise Python exceptions. */
+        (void)deflate9End(&self->zst);
+        self->is_initialised = 0;
+    }
+    Py_XDECREF(self->unused_data);
+    Py_XDECREF(self->unconsumed_tail);
+    Py_XDECREF(self->zdict);
     if (self->lock) {
         PyThread_free_lock(self->lock);
+        self->lock = NULL;
     }
-    if (self->is_initialised) {
-        int err = deflate9End(&self->zst);
-        switch (err) {
-            case Z_OK:
-                break;
-            case Z_DATA_ERROR:
-                PyErr_SetString(PyExc_IOError,
-                                "The stream was freed prematurely (some input or output was discarded).");
-                break;
-            case Z_STREAM_ERROR:
-                PyErr_SetString(PyExc_IOError, "The stream state was inconsistent.");
-                break;
-            default:
-                PyErr_BadInternalCall();
-                break;
-        }
+    if (self->eof_lock) {
+        PyThread_free_lock(self->eof_lock);
+        self->eof_lock = NULL;
     }
     PyTypeObject *tp = Py_TYPE(self);
     tp->tp_free((PyObject*)self);
@@ -344,34 +407,42 @@ PyDoc_STRVAR(Deflater_doc, "A Deflate64 deflater.\n\n"
 static int
 Deflater_init(compobject *self, PyObject *args, PyObject *kwargs)
 {
-    /* only called once */
-    if (self->is_initialised) {
+    int ret = -1;
+
+    if (compobject_has_been_initialised(self)) {
         PyErr_SetString(PyExc_RuntimeError, init_twice_msg);
-        goto error;
+        return -1;
+    }
+
+    ACQUIRE_LOCK(self);
+    /* only called once */
+    if (self->has_been_initialised) {
+        PyErr_SetString(PyExc_RuntimeError, init_twice_msg);
+        goto done;
     }
 
     self->zst.zalloc = zlib_alloc;
     self->zst.zfree = zlib_free;
 
-    self->is_initialised = 1;
-
     int err = deflate9Init2(&self->zst);
     switch (err) {
         case Z_OK:
-            goto success;
+            self->is_initialised = 1;
+            compobject_mark_initialised(self);
+            ret = 0;
+            break;
         case Z_MEM_ERROR:
             PyErr_NoMemory();
             break;
         case Z_STREAM_ERROR:
         default:
             PyErr_BadInternalCall();
+            break;
     }
 
-error:
-    return -1;
-
-success:
-    return 0;
+done:
+    RELEASE_LOCK(self);
+    return ret;
 }
 
 PyDoc_STRVAR(Deflater_deflate_doc, "deflate()\n"
@@ -394,6 +465,11 @@ Deflater_deflate(compobject *self, PyObject *args, PyObject *kwargs) {
     }
 
     ACQUIRE_LOCK(self);
+
+    if (!self->is_initialised) {
+        PyErr_SetString(PyExc_ValueError, "Deflater is not initialized or already flushed");
+        goto error;
+    }
 
     self->zst.next_in = data.buf;
     Py_ssize_t ibuflen = data.len;
@@ -435,6 +511,7 @@ error:
     RetVal = NULL;
  success:
     RELEASE_LOCK(self);
+    PyBuffer_Release(&data);
     return RetVal;
 }
 
@@ -467,6 +544,11 @@ Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
 
     ACQUIRE_LOCK(self);
 
+    if (!self->is_initialised) {
+        PyErr_SetString(PyExc_ValueError, "Deflater is not initialized or already flushed");
+        goto error;
+    }
+
     self->zst.next_in = NULL;
     self->zst.avail_in = 0;
 
@@ -494,7 +576,7 @@ Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
 
     if (err == Z_STREAM_END && mode == Z_FINISH) {
         err = deflate9End(&self->zst);
-        self->eof = 1;
+        compobject_set_eof(self, 1);
         if (err != Z_OK) {
             PyErr_Format(PyExc_RuntimeError, "deflater9End return an unexpected return code %d\n", err);
             goto error;
@@ -530,18 +612,21 @@ Inflater_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
 
 static void
 Inflater_dealloc(compobject *self) {
+    PyObject_GC_UnTrack(self);
+    if (self->is_initialised) {
+        (void)inflate9End(&self->zst);
+        self->is_initialised = 0;
+    }
+    Py_XDECREF(self->unused_data);
+    Py_XDECREF(self->unconsumed_tail);
+    Py_XDECREF(self->zdict);
     if (self->lock) {
         PyThread_free_lock(self->lock);
+        self->lock = NULL;
     }
-
-    int err = inflate9End(&self->zst);
-    switch (err) {
-        case Z_OK:
-            break;
-        case Z_STREAM_ERROR:
-        default:
-            PyErr_BadInternalCall();
-            break;
+    if (self->eof_lock) {
+        PyThread_free_lock(self->eof_lock);
+        self->eof_lock = NULL;
     }
 
     PyTypeObject *tp = Py_TYPE(self);
@@ -556,10 +641,18 @@ PyDoc_STRVAR(Inflater_doc, "A Deflate64 inflater.\n\n"
 static int
 Inflater_init(compobject *self, PyObject *args, PyObject *kwargs)
 {
-    /* Only called once */
-    if (self->is_initialised) {
+    int ret = -1;
+
+    if (compobject_has_been_initialised(self)) {
         PyErr_SetString(PyExc_RuntimeError, init_twice_msg);
-        goto error;
+        return -1;
+    }
+
+    ACQUIRE_LOCK(self);
+    /* Only called once */
+    if (self->has_been_initialised) {
+        PyErr_SetString(PyExc_RuntimeError, init_twice_msg);
+        goto done;
     }
     self->zst.opaque = NULL;
     self->zst.zalloc = zlib_alloc;
@@ -570,20 +663,21 @@ Inflater_init(compobject *self, PyObject *args, PyObject *kwargs)
     switch (err) {
         case Z_OK:
             self->is_initialised = 1;
-            goto success;
+            compobject_mark_initialised(self);
+            ret = 0;
+            break;
         case Z_STREAM_ERROR:
         case Z_MEM_ERROR:
             PyErr_NoMemory();
-            goto error;
+            break;
         default:
             PyErr_BadInternalCall();
+            break;
     }
 
-error:
-    return -1;
-
-success:
-    return 0;
+done:
+    RELEASE_LOCK(self);
+    return ret;
 }
 
 PyDoc_STRVAR(Inflater_inflate_doc, "inflate()\n"
@@ -607,20 +701,32 @@ Inflater_inflate(compobject *self,  PyObject *args, PyObject *kwargs) {
     }
 
     if (max_length < 0) {
+        PyBuffer_Release(&data);
         PyErr_SetString(PyExc_ValueError, "max_length must be non-negative");
         return NULL;
     } else if (max_length == 0) {
         max_length = -1;
     }
 
-    self->zst.next_in = data.buf;
-    ibuflen = data.len;
-
-    if (OutputBuffer_InitAndGrow(&buffer, max_length, &self->zst.next_out, &self->zst.avail_out) < 0) {
-        goto abort;
+    Byte FAR *init_next_out = NULL;
+    uint32_t init_avail_out = 0;
+    if (OutputBuffer_InitAndGrow(&buffer, max_length, &init_next_out, &init_avail_out) < 0) {
+        OutputBuffer_OnError(&buffer);
+        PyBuffer_Release(&data);
+        return NULL;
     }
 
     ACQUIRE_LOCK(self);
+
+    if (!self->is_initialised) {
+        PyErr_SetString(PyExc_ValueError, "Inflater is not initialized");
+        goto abort;
+    }
+
+    self->zst.next_in = data.buf;
+    self->zst.next_out = init_next_out;
+    self->zst.avail_out = init_avail_out;
+    ibuflen = data.len;
 
     do {
         arrange_input_buffer(&self->zst, &ibuflen);
@@ -655,7 +761,7 @@ save:
         goto abort;
 
     if (err == Z_STREAM_END) {
-        self->eof = 1;
+        compobject_set_eof(self, 1);
     } else if (err != Z_OK && err != Z_BUF_ERROR) {
         // Z_STREAM_ERROR (-2)
         // Z_DATA_ERROR   (-3): case BAD
@@ -673,7 +779,19 @@ save:
     RetVal = NULL;
  success:
     RELEASE_LOCK(self);
+    PyBuffer_Release(&data);
     return RetVal;
+}
+
+
+static PyObject *
+compobject_get_eof(compobject *self, void *closure)
+{
+    char eof;
+    PyThread_acquire_lock(self->eof_lock, 1);
+    eof = self->eof;
+    PyThread_release_lock(self->eof_lock);
+    return PyBool_FromLong(eof);
 }
 
 
@@ -687,9 +805,8 @@ static PyMethodDef Deflater_methods[] = {
 
 PyDoc_STRVAR(Deflater_eof__doc, "True if the end-of-stream marker has been reached.");
 
-static PyMemberDef Deflater_members[] = {
-        {"eof", T_BOOL, offsetof(compobject, eof),
-                READONLY, Deflater_eof__doc},
+static PyGetSetDef Deflater_getset[] = {
+        {"eof", (getter)compobject_get_eof, NULL, Deflater_eof__doc, NULL},
         {NULL}
 };
 
@@ -701,9 +818,8 @@ static PyMethodDef Inflater_methods[] = {
 
 PyDoc_STRVAR(Inflater_eof__doc, "True if the end-of-stream marker has been reached.");
 
-static PyMemberDef Inflater_members[] = {
-    {"eof", T_BOOL, offsetof(compobject, eof),
-     READONLY, Inflater_eof__doc},
+static PyGetSetDef Inflater_getset[] = {
+    {"eof", (getter)compobject_get_eof, NULL, Inflater_eof__doc, NULL},
     {NULL}
 };
 
@@ -711,9 +827,10 @@ static PyMemberDef Inflater_members[] = {
 static PyType_Slot Deflater_slots[] = {
         {Py_tp_new, Deflater_new},
         {Py_tp_dealloc, Deflater_dealloc},
+        {Py_tp_traverse, compobject_traverse},
         {Py_tp_init, Deflater_init},
         {Py_tp_methods, Deflater_methods},
-        {Py_tp_members, Deflater_members},
+        {Py_tp_getset, Deflater_getset},
         {Py_tp_doc, (char *)Deflater_doc},
         {0, 0}
 };
@@ -721,9 +838,10 @@ static PyType_Slot Deflater_slots[] = {
 static PyType_Slot Inflater_slots[] = {
     {Py_tp_new, Inflater_new},
     {Py_tp_dealloc, Inflater_dealloc},
+    {Py_tp_traverse, compobject_traverse},
     {Py_tp_init, Inflater_init},
     {Py_tp_methods, Inflater_methods},
-    {Py_tp_members, Inflater_members},
+    {Py_tp_getset, Inflater_getset},
     {Py_tp_doc, (char *)Inflater_doc},
     {0, 0}
 };
@@ -731,14 +849,14 @@ static PyType_Slot Inflater_slots[] = {
 static PyType_Spec Deflater_type_spec = {
         .name = "_inflate64.Deflater",
         .basicsize = sizeof(compobject),
-        .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+        .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,
         .slots = Deflater_slots,
 };
 
 static PyType_Spec Inflater_type_spec = {
         .name = "_inflate64.Inflater",
         .basicsize = sizeof(compobject),
-        .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+        .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,
         .slots = Inflater_slots,
 };
 
@@ -749,16 +867,24 @@ static PyType_Spec Inflater_type_spec = {
 static int
 _inflate64_traverse(PyObject *module, visitproc visit, void *arg)
 {
-    Py_VISIT(static_state.Inflate64Error);
-    Py_VISIT(static_state.Inflate64_type);
+    _inflate64_state *state = get_inflate64_state(module);
+    if (state != NULL) {
+        Py_VISIT(state->Inflate64Error);
+        Py_VISIT(state->Deflate64_type);
+        Py_VISIT(state->Inflate64_type);
+    }
     return 0;
 }
 
 static int
 _inflate64_clear(PyObject *module)
 {
-    Py_CLEAR(static_state.Inflate64Error);
-    Py_CLEAR(static_state.Inflate64_type);
+    _inflate64_state *state = get_inflate64_state(module);
+    if (state != NULL) {
+        Py_CLEAR(state->Inflate64Error);
+        Py_CLEAR(state->Deflate64_type);
+        Py_CLEAR(state->Inflate64_type);
+    }
     return 0;
 }
 
@@ -767,15 +893,6 @@ _inflate64_free(void *module) {
     _inflate64_clear((PyObject *)module);
 }
 
-static PyModuleDef _inflate64module = {
-    PyModuleDef_HEAD_INIT,
-    .m_name = "_inflate64",
-    .m_size = -1,
-    .m_traverse = _inflate64_traverse,
-    .m_clear = _inflate64_clear,
-    .m_free = _inflate64_free
-};
-
 
 static inline int
 add_type_to_module(PyObject *module, const char *name,
@@ -783,43 +900,64 @@ add_type_to_module(PyObject *module, const char *name,
 {
     PyObject *temp;
 
-    temp = PyType_FromSpec(type_spec);
-    if (PyModule_AddObject(module, name, temp) < 0) {
-        Py_XDECREF(temp);
+    temp = PyType_FromModuleAndSpec(module, type_spec, NULL);
+    if (temp == NULL) {
+        return -1;
+    }
+    if (PyObject_SetAttrString(module, name, temp) < 0) {
+        Py_DECREF(temp);
         return -1;
     }
 
-    Py_INCREF(temp);
     *dest = (PyTypeObject*) temp;
 
     return 0;
 }
 
-PyMODINIT_FUNC
-PyInit__inflate64(void) {
-    PyObject *module;
-
-    module = PyModule_Create(&_inflate64module);
-    if (!module) {
-        goto error;
+static int
+_inflate64_exec(PyObject *module)
+{
+    _inflate64_state *state = get_inflate64_state(module);
+    if (state == NULL) {
+        return -1;
     }
     if (add_type_to_module(module,
                            "Deflater",
                            &Deflater_type_spec,
-                           &static_state.Inflate64_type) < 0) {
-        goto error;
+                           &state->Deflate64_type) < 0) {
+        return -1;
     }
     if (add_type_to_module(module,
                            "Inflater",
                            &Inflater_type_spec,
-                           &static_state.Inflate64_type) < 0) {
-        goto error;
+                           &state->Inflate64_type) < 0) {
+        return -1;
     }
-    return module;
+    return 0;
+}
 
-error:
-     _inflate64_clear(NULL);
-     Py_XDECREF(module);
+static PyModuleDef_Slot _inflate64_slots[] = {
+    {Py_mod_exec, _inflate64_exec},
+#ifdef Py_mod_multiple_interpreters
+    {Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED},
+#endif
+#ifdef Py_mod_gil
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
+    {0, NULL}
+};
 
-     return NULL;
+static PyModuleDef _inflate64module = {
+    PyModuleDef_HEAD_INIT,
+    .m_name = "_inflate64",
+    .m_size = sizeof(_inflate64_state),
+    .m_slots = _inflate64_slots,
+    .m_traverse = _inflate64_traverse,
+    .m_clear = _inflate64_clear,
+    .m_free = _inflate64_free
+};
+
+PyMODINIT_FUNC
+PyInit__inflate64(void) {
+    return PyModuleDef_Init(&_inflate64module);
 }

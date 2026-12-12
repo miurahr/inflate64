@@ -7,6 +7,8 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+* Accept literal-only dynamic blocks with no distance codes.
+
 v1.0.4_
 =======
 

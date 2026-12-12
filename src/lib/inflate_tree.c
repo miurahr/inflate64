@@ -104,7 +104,17 @@ unsigned short FAR *work;
     for (max = MAX_BITS; max >= 1; max--)
         if (count[max] != 0) break;
     if (root > max) root = max;
-    if (max == 0) return -1;            /* no codes! */
+    if (max == 0) {
+        if (type != DISTS) return -1;
+        /* Literal-only blocks may have no distance codes. Reject any use. */
+        this.op = 64;
+        this.bits = 1;
+        this.val = 0;
+        *(*table)++ = this;
+        *(*table)++ = this;
+        *bits = 1;
+        return 0;
+    }
     for (min = 1; min <= MAX_BITS; min++)
         if (count[min] != 0) break;
     if (root < min) root = min;

@@ -464,6 +464,17 @@ Deflater_deflate(compobject *self, PyObject *args, PyObject *kwargs) {
         return NULL;
     }
 
+    /* Allocate the initial output buffer before taking the lock: creating
+       the list may run the GC, and a finalizer using this same object would
+       otherwise deadlock on the non-reentrant lock. */
+    Byte FAR *init_next_out = NULL;
+    uint32_t init_avail_out = 0;
+    if (OutputBuffer_InitAndGrow(&buffer, -1, &init_next_out, &init_avail_out) < 0) {
+        OutputBuffer_OnError(&buffer);
+        PyBuffer_Release(&data);
+        return NULL;
+    }
+
     ACQUIRE_LOCK(self);
 
     if (!self->is_initialised) {
@@ -472,11 +483,9 @@ Deflater_deflate(compobject *self, PyObject *args, PyObject *kwargs) {
     }
 
     self->zst.next_in = data.buf;
+    self->zst.next_out = init_next_out;
+    self->zst.avail_out = init_avail_out;
     Py_ssize_t ibuflen = data.len;
-
-    if (OutputBuffer_InitAndGrow(&buffer, -1, &self->zst.next_out, &self->zst.avail_out) < 0) {
-        goto error;
-    }
 
     do {
         arrange_input_buffer(&self->zst, &ibuflen);
@@ -542,6 +551,17 @@ Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
         return PyBytes_FromStringAndSize(NULL, 0);
     }
 
+    /* Allocate the initial output buffer before taking the lock: creating
+       the list may run the GC, and a finalizer using this same object would
+       otherwise deadlock on the non-reentrant lock. */
+    Byte FAR *init_next_out = NULL;
+    uint32_t init_avail_out = 0;
+    if (OutputBuffer_InitAndGrow(&buffer, -1, &init_next_out, &init_avail_out) < 0) {
+        OutputBuffer_OnError(&buffer);
+        PyErr_NoMemory();
+        return NULL;
+    }
+
     ACQUIRE_LOCK(self);
 
     if (!self->is_initialised) {
@@ -551,11 +571,8 @@ Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
 
     self->zst.next_in = NULL;
     self->zst.avail_in = 0;
-
-    if (OutputBuffer_InitAndGrow(&buffer, -1, &self->zst.next_out, &self->zst.avail_out) < 0) {
-        PyErr_NoMemory();
-        goto error;
-    }
+    self->zst.next_out = init_next_out;
+    self->zst.avail_out = init_avail_out;
 
     do {
         if (self->zst.avail_out == 0) {

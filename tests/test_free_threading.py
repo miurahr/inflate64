@@ -183,3 +183,44 @@ def test_deflater_rejects_after_flush_and_reinit():
         compressor.flush()
     with pytest.raises(RuntimeError):
         compressor.__init__()
+
+
+@pytest.mark.parametrize("operation", ["deflate", "flush"])
+def test_deflater_gc_reentrancy_does_not_deadlock(operation):
+    # On Python <= 3.11 the GC runs inside allocations, so a finalizer may use
+    # the Deflater while an outer call is allocating its output buffer.
+    # Sweep the threshold so that a collection hits each allocation in turn.
+    pkg_root = str(pathlib.Path(inflate64.__file__).resolve().parent.parent)
+    code = (
+        "import gc, sys\n"
+        f"sys.path.insert(0, {pkg_root!r})\n"
+        "import inflate64\n"
+        "class Finalizer:\n"
+        "    def __init__(self, obj):\n"
+        "        self.obj = obj\n"
+        "        self.cycle = self\n"
+        "    def __del__(self):\n"
+        "        try:\n"
+        "            self.obj.deflate(b'')\n"
+        "        except ValueError:\n"
+        "            pass  # already flushed\n"
+        "for offset in range(-4, 13):\n"
+        "    gc.disable()\n"
+        "    gc.collect()\n"
+        "    compressor = inflate64.Deflater()\n"
+        "    args = (b'',) if sys.argv[1] == 'deflate' else ()\n"
+        "    method = getattr(compressor, sys.argv[1])\n"
+        "    Finalizer(compressor)\n"
+        "    gc.set_threshold(max(1, gc.get_count()[0] + offset))\n"
+        "    gc.enable()\n"
+        "    method(*args)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, operation],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    msg = f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert proc.returncode == 0, msg

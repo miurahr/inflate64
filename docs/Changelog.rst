@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
   It raises ``inflate64.error``; create a new ``Deflater`` instead.
 * Use the precomputed constant tables in Windows (MSVC) builds, instead of building them at
   run time in a way that was not thread-safe.
+* Accept literal-only dynamic blocks with no distance codes.
 
 v1.1.0_
 =======

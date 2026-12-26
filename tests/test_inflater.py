@@ -82,3 +82,33 @@ def test_decompress_larger():
             remaining -= len(data)
     assert decompressor.eof
     assert m.digest() == expected
+
+
+@pytest.mark.parametrize("chunk_size", [1, 64])
+@pytest.mark.parametrize(
+    "compressed,expected",
+    [
+        ("05c0010900000080a0ffaf05", b""),
+        ("05c0010900000080a06dfe3f2502", b"A"),
+    ],
+    ids=["empty", "literal"],
+)
+def test_dynamic_block_without_distances(compressed, expected, chunk_size):
+    # RFC 1951 section 3.2.7 permits a zero-bit distance code for literal-only blocks.
+    data = bytes.fromhex(compressed)
+    decompressor = inflate64.Inflater()
+    result = b"".join(decompressor.inflate(data[i : i + chunk_size]) for i in range(0, len(data), chunk_size))
+    assert result == expected
+    assert decompressor.eof
+
+
+@pytest.mark.parametrize("chunk_size", [1, 64])
+@pytest.mark.parametrize("compressed", ["0dc0010900000080a06dfe3f5558", "0dc0010900000080a06dfe3f5578"])
+def test_match_without_distance_code(compressed, chunk_size):
+    # A literal A followed by length 3, with either distance bit but no distance codes.
+    data = bytes.fromhex(compressed)
+    decompressor = inflate64.Inflater()
+    with pytest.raises(ValueError, match="error code is -3"):
+        for i in range(0, len(data), chunk_size):
+            decompressor.inflate(data[i : i + chunk_size])
+    assert not decompressor.eof

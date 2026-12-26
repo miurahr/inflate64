@@ -1,6 +1,6 @@
 [project]
 name = "inflate64"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 description = "deflate64 compression/decompression library"
 readme = "README.rst"
 license = "LGPL-2.1-or-later"
@@ -16,11 +16,11 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",    
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: Implementation :: CPython",
     "Topic :: Software Development :: Libraries :: Python Modules",
@@ -65,7 +65,7 @@ Changelog = "https://inflate64.readthedocs.io/en/latest/changelog.html"
 
 [tool.black]
 line-length = 125
-target-version = ['py310']
+target-version = ['py311']
 
 [tool.coverage.paths]
 source = ["src", "*/site-packages"]
@@ -112,7 +112,7 @@ build-frontend = "build[uv]"
 [tool.tox]
 legacy_tox_ini = """
 [tox]
-envlist = check, py{310,311,312,313,314}, docs
+envlist = check, py{311,312,313,314,315}, docs
 
 [testenv]
 passenv = PYTEST_ADDOPTS

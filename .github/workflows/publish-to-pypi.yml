@@ -21,6 +21,7 @@ jobs:
         with:
           fetch-depth: 0 # Required for setuptools_scm
           persist-credentials: false
+          filter: blob:none
       - uses: astral-sh/setup-uv@1e862dfacbd1d6d858c55d9b792c756523627244 # v7.1.4
         with:
           enable-cache: false
@@ -44,7 +45,6 @@ jobs:
           - ubuntu-24.04-arm
           - windows-latest
           - windows-11-arm
-          - macos-13
           - macos-latest
 
     steps:
@@ -52,6 +52,7 @@ jobs:
         with:
           fetch-depth: 0 # Required for setuptools_scm
           persist-credentials: false
+          filter: blob:none
 
       - uses: astral-sh/setup-uv@1e862dfacbd1d6d858c55d9b792c756523627244 # v7.1.4
         with:

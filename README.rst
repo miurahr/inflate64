@@ -7,8 +7,6 @@ inflate64
 .. image:: https://github.com/miurahr/inflate64/actions/workflows/run-tox-tests.yml/badge.svg?branch=main
     :target: https://github.com/miurahr/inflate64/actions/workflows/run-tox-tests.yml
 
-.. image:: https://ci.codeberg.org/api/badges/12505/status.svg
-    :target: https://ci.codeberg.org/repos/12505
 
 
 The ``inflate64`` is a python package to provide ``Deflater`` and ``Inflater`` class to compress and

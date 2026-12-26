@@ -7,8 +7,13 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+v1.1.0_
+=======
+
 * Fix silent data corruption: match lengths 259-261 read past ``length_code[]``
   in ``l_code()``, so 256-519 bytes were lost on decompression.
+  Streams already corrupted by an earlier version cannot be repaired;
+  compress the original data again.
 * Fix leak of the input buffer: ``deflate()`` and ``inflate()`` never called ``PyBuffer_Release()``.
 * Fix leak of ``unused_data`` and ``unconsumed_tail`` when a ``Deflater``/``Inflater`` is deallocated.
 * Do not set exceptions from destructors: dropping a ``Deflater`` without ``flush()``,
@@ -24,6 +29,12 @@ All notable changes to this project will be documented in this file.
 * ``Deflater.__init__`` marks the stream initialised only when initialisation succeeds.
 * Module state kept the ``Deflater`` type in the ``Inflater`` slot.
 * Fix signed integer overflow (undefined behaviour) in ``send_bits()`` for 16-bit extra bits.
+* Support Python 3.15
+* Drop support for Python 3.9 and 3.10
+* Drop free-threading package release. which is not supported yet.
+* Stop publishing 32-bit Windows wheels, and macOS ``universal2`` wheels in favour of
+  separate ``x86_64`` and ``arm64`` wheels
+* Update GitHub Actions CI/CD scripts
 
 v1.0.4_
 =======
@@ -145,7 +156,8 @@ v0.1.1_
 * Support decompression/inflation
 
 .. History links
-.. _Unreleased: https://github.com/miurahr/inflate64/compare/v1.0.4...HEAD
+.. _Unreleased: https://github.com/miurahr/inflate64/compare/v1.1.0...HEAD
+.. _v1.1.0: https://github.com/miurahr/inflate64/compare/v1.0.4...v1.1.0
 .. _v1.0.4: https://github.com/miurahr/inflate64/compare/v1.0.3...v1.0.4
 .. _v1.0.3: https://github.com/miurahr/inflate64/compare/v1.0.2...v1.0.3
 .. _v1.0.2: https://github.com/miurahr/inflate64/compare/v1.0.1...v1.0.2

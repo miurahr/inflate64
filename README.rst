@@ -14,6 +14,15 @@ decompress with Enhanced Deflate compression algorithm.
 
 The project is in ``Production/Stable`` status.
 
+Requirements
+------------
+
+* CPython 3.11 or later. Binary wheels are provided for Python 3.11 to 3.15.
+
+Free-threaded Python (such as ``3.14t``) is not supported yet, and no wheels are provided for it.
+If you build the package from source on free-threaded Python, importing it enables the GIL again.
+
+
 How to use
 ----------
 
@@ -41,6 +50,17 @@ You can also compress data by instantiating ``Deflater`` class and call ``deflat
   compressor = inflate64.Deflater()
   compressed = compressor.deflate(data)
   compressed += compressor.flush()
+
+
+``Deflater`` raises ``inflate64.error``, a subclass of ``RuntimeError``, when compression fails,
+for example when it is used after ``flush()``. ``Inflater`` raises ``ValueError`` for invalid data.
+
+.. code-block:: python
+
+  try:
+      compressor.deflate(more_data)  # already flushed
+  except inflate64.error as e:
+      print(e)
 
 
 License

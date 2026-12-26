@@ -23,7 +23,7 @@
 #define MAX_BITS 15
 /* All codes must not exceed MAX_BITS bits */
 
-#ifdef __STDC__
+#if defined(__STDC__) || defined(_MSC_VER)
 #ifndef STDC
 #define STDC
 #endif

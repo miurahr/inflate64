@@ -7,6 +7,16 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+* Support free-threaded Python (PEP 703): importing the package no longer enables the GIL.
+  Publish wheels for Python 3.14t and 3.15t.
+* Support subinterpreters, including those with their own GIL:
+  use multi-phase initialization (PEP 489) and per-module state.
+* Fix deadlock on Python 3.11: when a garbage collection started inside ``deflate()``,
+  ``flush()`` or ``inflate()``, a finalizer using the same object blocked forever.
+* ``Deflater.__init__()`` can no longer be called again after ``flush()``.
+  It raises ``inflate64.error``; create a new ``Deflater`` instead.
+* Use the precomputed constant tables in Windows (MSVC) builds, instead of building them at
+  run time in a way that was not thread-safe.
 * Accept literal-only dynamic blocks with no distance codes.
 
 v1.1.0_

@@ -11,6 +11,10 @@ Requirements
 
 * CPython 3.11 or later. Binary wheels are provided for Python 3.11 to 3.15.
 
+Free-threaded Python is supported from version 1.2.0, with binary wheels for ``3.14t`` and ``3.15t``.
+Importing the package keeps the GIL disabled. Calls on the same ``Deflater`` or ``Inflater`` object
+are serialized by a lock, so use a separate object for each stream to run in parallel.
+
 
 
 How to use

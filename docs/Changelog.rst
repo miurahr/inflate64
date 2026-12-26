@@ -7,9 +7,6 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
-v1.2.0_
-=======
-
 * Support free-threaded Python (PEP 703): importing the package no longer enables the GIL.
   Publish wheels for Python 3.14t and 3.15t.
 * Support subinterpreters, including those with their own GIL:
@@ -170,8 +167,7 @@ v0.1.1_
 * Support decompression/inflation
 
 .. History links
-.. _Unreleased: https://github.com/miurahr/inflate64/compare/v1.2.0...HEAD
-.. _v1.2.0: https://github.com/miurahr/inflate64/compare/v1.1.0...v1.2.0
+.. _Unreleased: https://github.com/miurahr/inflate64/compare/v1.1.0...HEAD
 .. _v1.1.0: https://github.com/miurahr/inflate64/compare/v1.0.4...v1.1.0
 .. _v1.0.4: https://github.com/miurahr/inflate64/compare/v1.0.3...v1.0.4
 .. _v1.0.3: https://github.com/miurahr/inflate64/compare/v1.0.2...v1.0.3

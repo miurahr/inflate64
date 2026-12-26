@@ -7,6 +7,20 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+* Fix silent data corruption: match lengths 259-261 read past ``length_code[]``
+  in ``l_code()``, so 256-519 bytes were lost on decompression.
+* Fix leak of the input buffer: ``deflate()`` and ``inflate()`` never called ``PyBuffer_Release()``.
+* Fix leak of ``unused_data`` and ``unconsumed_tail`` when a ``Deflater``/``Inflater`` is deallocated.
+* Do not set exceptions from destructors: dropping a ``Deflater`` without ``flush()``,
+  or an ``Inflater`` that was never initialised, left a pending exception that
+  surfaced in unrelated code.
+* ``inflate()`` now takes the lock before touching the stream, and no longer
+  releases a lock it does not hold when the first output allocation fails.
+* ``deflate()`` after ``flush()`` raises ``RuntimeError`` instead of ``SystemError``.
+* ``Deflater.__init__`` marks the stream initialised only when initialisation succeeds.
+* Module state kept the ``Deflater`` type in the ``Inflater`` slot.
+* Fix signed integer overflow (undefined behaviour) in ``send_bits()`` for 16-bit extra bits.
+
 v1.0.4_
 =======
 

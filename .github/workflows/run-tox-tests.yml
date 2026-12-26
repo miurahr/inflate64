@@ -7,6 +7,9 @@ on:
       - releases/*
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ${{ matrix.os }}
@@ -14,7 +17,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm, windows-11-arm]
         python-version: [
-            "3.10",
             "3.11",
             "3.12",
             "3.13",
@@ -29,14 +31,16 @@ jobs:
             python-version: "3.14"
         exclude:
           - os: windows-11-arm
-            python-version: "3.10"
+            python-version: "3.11"
           - os: windows-11-arm
             python-version: "3.13t"
     name: Test Python ${{ matrix.python-version }} on ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          fetch-depth: 20
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: 'false'
       - name: Setup python
         uses: actions/setup-python@v6
         with:

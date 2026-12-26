@@ -179,46 +179,124 @@ def test_shared_deflater_and_inflater_concurrent_access():
 def test_deflater_rejects_after_flush_and_reinit():
     compressor = inflate64.Deflater()
     _ = compressor.deflate(b"abc") + compressor.flush()
-    with pytest.raises(ValueError):
+    with pytest.raises(inflate64.error):
         compressor.deflate(b"more")
-    with pytest.raises(ValueError):
+    with pytest.raises(inflate64.error):
         compressor.flush()
-    with pytest.raises(RuntimeError):
+    with pytest.raises(inflate64.error, match="after flush"):
         compressor.__init__()
 
 
-@pytest.mark.parametrize("operation", ["deflate", "flush"])
-def test_deflater_gc_reentrancy_does_not_deadlock(operation):
-    # On Python <= 3.11 the GC runs inside allocations, so a finalizer may use
-    # the Deflater while an outer call is allocating its output buffer.
+@pytest.mark.parametrize("cls", [inflate64.Deflater, inflate64.Inflater])
+def test_init_twice_raises_runtime_error(cls):
+    obj = cls()
+    with pytest.raises(RuntimeError, match="called twice") as excinfo:
+        obj.__init__()
+    assert excinfo.type is RuntimeError
+
+
+def test_uninitialised_objects_raise():
+    deflater = inflate64.Deflater.__new__(inflate64.Deflater)
+    with pytest.raises(inflate64.error):
+        deflater.deflate(b"data")
+    with pytest.raises(inflate64.error):
+        deflater.flush()
+    inflater = inflate64.Inflater.__new__(inflate64.Inflater)
+    with pytest.raises(ValueError):
+        inflater.inflate(b"data")
+
+
+def test_subclass_raises_module_error():
+    # The module state must be found through the MRO, not only on the exact type.
+    class Sub(inflate64.Deflater):
+        pass
+
+    class SubSub(Sub):
+        pass
+
+    for cls in (Sub, SubSub):
+        compressor = cls()
+        compressor.flush()
+        with pytest.raises(inflate64.error):
+            compressor.deflate(b"more")
+        with pytest.raises(inflate64.error):
+            compressor.flush()
+
+
+GC_REENTRANCY_SCRIPT = """
+import gc, sys
+sys.path.insert(0, sys.argv[1])
+import inflate64
+
+operation, flushed = sys.argv[2], sys.argv[3] == "flushed"
+in_call = False
+hits = 0
+
+
+class Finalizer:
+    def __init__(self, obj):
+        self.obj = obj
+        self.cycle = self
+
+    def __del__(self):
+        global hits
+        hits += in_call
+        if operation == "inflate":
+            self.obj.inflate(b"")
+            return
+        try:
+            self.obj.deflate(b"")
+        except inflate64.error:
+            pass  # already flushed
+
+
+for offset in range(-4, 13):
+    gc.disable()
+    gc.collect()
+    obj = inflate64.Inflater() if operation == "inflate" else inflate64.Deflater()
+    if flushed:
+        obj.flush()
+    args = () if operation == "flush" else (b"",)
+    method = getattr(obj, operation)
+    Finalizer(obj)
+    try:
+        # While an exception is handled, setting another one allocates a
+        # GC-tracked instance even on Python 3.11.
+        raise KeyError
+    except KeyError:
+        gc.set_threshold(max(1, gc.get_count()[0] + offset))
+        gc.enable()
+        try:
+            in_call = True
+            method(*args)
+            in_call = False
+        except inflate64.error:
+            in_call = False
+            assert flushed
+        else:
+            assert not flushed
+gc.disable()
+print(hits)
+"""
+
+
+@pytest.mark.parametrize(
+    "operation, state",
+    [
+        ("deflate", "active"),
+        ("flush", "active"),
+        ("inflate", "active"),
+        ("deflate", "flushed"),
+        ("flush", "flushed"),
+    ],
+)
+def test_gc_reentrancy_does_not_deadlock(operation, state):
+    # On Python 3.11 the GC runs inside allocations, so a finalizer may use the
+    # object while an outer call allocates its output buffer or its exception.
     # Sweep the threshold so that a collection hits each allocation in turn.
     pkg_root = str(pathlib.Path(inflate64.__file__).resolve().parent.parent)
-    code = (
-        "import gc, sys\n"
-        f"sys.path.insert(0, {pkg_root!r})\n"
-        "import inflate64\n"
-        "class Finalizer:\n"
-        "    def __init__(self, obj):\n"
-        "        self.obj = obj\n"
-        "        self.cycle = self\n"
-        "    def __del__(self):\n"
-        "        try:\n"
-        "            self.obj.deflate(b'')\n"
-        "        except ValueError:\n"
-        "            pass  # already flushed\n"
-        "for offset in range(-4, 13):\n"
-        "    gc.disable()\n"
-        "    gc.collect()\n"
-        "    compressor = inflate64.Deflater()\n"
-        "    args = (b'',) if sys.argv[1] == 'deflate' else ()\n"
-        "    method = getattr(compressor, sys.argv[1])\n"
-        "    Finalizer(compressor)\n"
-        "    gc.set_threshold(max(1, gc.get_count()[0] + offset))\n"
-        "    gc.enable()\n"
-        "    method(*args)\n"
-    )
     proc = subprocess.run(
-        [sys.executable, "-c", code, operation],
+        [sys.executable, "-c", GC_REENTRANCY_SCRIPT, pkg_root, operation, state],
         capture_output=True,
         text=True,
         check=False,
@@ -226,3 +304,9 @@ def test_deflater_gc_reentrancy_does_not_deadlock(operation):
     )
     msg = f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
     assert proc.returncode == 0, msg
+    # An exception in __del__ is only printed; it must not go unnoticed.
+    assert proc.stderr == "", msg
+    if sys.version_info < (3, 12):
+        # Prove that the finalizer ran during the call. From Python 3.12 the
+        # GC runs from the eval breaker, so it may only run after the call.
+        assert int(proc.stdout) > 0, msg

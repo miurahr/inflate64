@@ -7,6 +7,49 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+v1.2.0_
+=======
+
+* Support free-threaded Python (PEP 703): importing the package no longer enables the GIL.
+  Publish wheels for Python 3.14t and 3.15t.
+* Support subinterpreters, including those with their own GIL:
+  use multi-phase initialization (PEP 489) and per-module state.
+* Fix deadlock on Python 3.11: when a garbage collection started inside ``deflate()``,
+  ``flush()`` or ``inflate()``, a finalizer using the same object blocked forever.
+* ``Deflater.__init__()`` can no longer be called again after ``flush()``.
+  It raises ``inflate64.error``; create a new ``Deflater`` instead.
+* Use the precomputed constant tables in Windows (MSVC) builds, instead of building them at
+  run time in a way that was not thread-safe.
+
+v1.1.0_
+=======
+
+* Fix silent data corruption: match lengths 259-261 read past ``length_code[]``
+  in ``l_code()``, so 256-519 bytes were lost on decompression.
+  Streams already corrupted by an earlier version cannot be repaired;
+  compress the original data again.
+* Fix leak of the input buffer: ``deflate()`` and ``inflate()`` never called ``PyBuffer_Release()``.
+* Fix leak of ``unused_data`` and ``unconsumed_tail`` when a ``Deflater``/``Inflater`` is deallocated.
+* Do not set exceptions from destructors: dropping a ``Deflater`` without ``flush()``,
+  or an ``Inflater`` that was never initialised, left a pending exception that
+  surfaced in unrelated code.
+* ``inflate()`` now takes the lock before touching the stream, and no longer
+  releases a lock it does not hold when the first output allocation fails.
+* Add the ``inflate64.error`` exception, which corresponds to ``zlib.error``.
+  It is a subclass of ``RuntimeError``.
+* ``deflate()`` after ``flush()`` raises ``inflate64.error`` instead of ``SystemError``.
+  A second ``flush()`` raises ``inflate64.error`` instead of a plain ``RuntimeError``.
+  The messages are the same as those of ``zlib``.
+* ``Deflater.__init__`` marks the stream initialised only when initialisation succeeds.
+* Module state kept the ``Deflater`` type in the ``Inflater`` slot.
+* Fix signed integer overflow (undefined behaviour) in ``send_bits()`` for 16-bit extra bits.
+* Support Python 3.15
+* Drop support for Python 3.9 and 3.10
+* Drop free-threading package release. which is not supported yet.
+* Stop publishing 32-bit Windows wheels, and macOS ``universal2`` wheels in favour of
+  separate ``x86_64`` and ``arm64`` wheels
+* Update GitHub Actions CI/CD scripts
+
 v1.0.4_
 =======
 
@@ -127,7 +170,9 @@ v0.1.1_
 * Support decompression/inflation
 
 .. History links
-.. _Unreleased: https://github.com/miurahr/inflate64/compare/v1.0.4...HEAD
+.. _Unreleased: https://github.com/miurahr/inflate64/compare/v1.2.0...HEAD
+.. _v1.2.0: https://github.com/miurahr/inflate64/compare/v1.1.0...v1.2.0
+.. _v1.1.0: https://github.com/miurahr/inflate64/compare/v1.0.4...v1.1.0
 .. _v1.0.4: https://github.com/miurahr/inflate64/compare/v1.0.3...v1.0.4
 .. _v1.0.3: https://github.com/miurahr/inflate64/compare/v1.0.2...v1.0.3
 .. _v1.0.2: https://github.com/miurahr/inflate64/compare/v1.0.1...v1.0.2

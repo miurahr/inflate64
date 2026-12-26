@@ -200,6 +200,81 @@ get_inflate64_state(PyObject *module)
     return (_inflate64_state *)PyModule_GetState(module);
 }
 
+static PyModuleDef _inflate64module;
+
+/* A failure noticed while the object lock is held.
+
+   Setting an exception can allocate a GC-tracked object. Up to Python 3.11
+   that may run the GC, and a finalizer that uses the same Deflater/Inflater
+   would then deadlock on the non-reentrant lock. So only record the failure
+   under the lock, and set the exception after RELEASE_LOCK().
+   The exception is running out of memory while the output buffer grows or
+   unconsumed input is saved: MemoryError is set under the lock there. */
+typedef struct {
+    int err;            /* zlib return code, Z_OK if nothing failed */
+    const char *msg;    /* what was being done */
+    const char *zmsg;   /* z_stream.msg, always a static string or NULL */
+} stream_failure;
+
+static inline void
+record_failure(stream_failure *failure, int err, const char *msg, const char *zmsg)
+{
+    failure->err = err;
+    failure->msg = msg;
+    failure->zmsg = zmsg;
+}
+
+/* Return a new reference to inflate64.error of the module that defines the
+   type of self. Never fails: falls back to its base class, RuntimeError. */
+static PyObject *
+get_error_type(compobject *self)
+{
+    /* Not PyType_GetModuleState(Py_TYPE(self)): that fails for a subclass
+       defined in Python. PyType_GetModuleByDef() walks the MRO. */
+    PyObject *module = PyType_GetModuleByDef(Py_TYPE(self), &_inflate64module);
+    if (module == NULL) {
+        PyErr_Clear();
+    } else {
+        /* The module may already be cleared while an object is still alive. */
+        _inflate64_state *state = get_inflate64_state(module);
+        if (state != NULL && state->Inflate64Error != NULL) {
+            return Py_NewRef(state->Inflate64Error);
+        }
+    }
+    return Py_NewRef(PyExc_RuntimeError);
+}
+
+/* Set inflate64.error, with the same message format as zlib.error.
+   Must not be called while the object lock is held. */
+static void
+set_inflate64_error(compobject *self, const stream_failure *failure)
+{
+    PyObject *type = get_error_type(self);
+    const char *zmsg = failure->zmsg;
+
+    if (zmsg == NULL) {
+        switch (failure->err) {
+            case Z_BUF_ERROR:
+                zmsg = "incomplete or truncated stream";
+                break;
+            case Z_STREAM_ERROR:
+                zmsg = "inconsistent stream state";
+                break;
+            case Z_DATA_ERROR:
+                zmsg = "invalid input data";
+                break;
+            default:
+                break;
+        }
+    }
+    if (zmsg == NULL) {
+        PyErr_Format(type, "Error %d %s", failure->err, failure->msg);
+    } else {
+        PyErr_Format(type, "Error %d %s: %.200s", failure->err, failure->msg, zmsg);
+    }
+    Py_DECREF(type);
+}
+
 static compobject *
 newcompobject(PyTypeObject *type)
 {
@@ -404,45 +479,65 @@ Deflater_dealloc(compobject *self)
 PyDoc_STRVAR(Deflater_doc, "A Deflate64 deflater.\n\n"
                            "Deflater.__init__(self)\n");
 
+/* __init__() was called again: inflate64.error if the stream was finished by
+   flush(), otherwise a plain RuntimeError.
+   Must not be called while the object lock is held. */
+static void
+set_deflater_reinit_error(compobject *self)
+{
+    char eof;
+    PyThread_acquire_lock(self->eof_lock, 1);
+    eof = self->eof;
+    PyThread_release_lock(self->eof_lock);
+
+    if (eof) {
+        PyObject *type = get_error_type(self);
+        PyErr_SetString(type, "Deflater cannot be reinitialized after flush()");
+        Py_DECREF(type);
+    } else {
+        PyErr_SetString(PyExc_RuntimeError, init_twice_msg);
+    }
+}
+
 static int
 Deflater_init(compobject *self, PyObject *args, PyObject *kwargs)
 {
-    int ret = -1;
+    int err;
 
     if (compobject_has_been_initialised(self)) {
-        PyErr_SetString(PyExc_RuntimeError, init_twice_msg);
+        set_deflater_reinit_error(self);
         return -1;
     }
 
     ACQUIRE_LOCK(self);
-    /* only called once */
+    /* Only called once. Another thread may have won the race. */
     if (self->has_been_initialised) {
-        PyErr_SetString(PyExc_RuntimeError, init_twice_msg);
-        goto done;
+        RELEASE_LOCK(self);
+        set_deflater_reinit_error(self);
+        return -1;
     }
 
+    self->zst.opaque = NULL;
     self->zst.zalloc = zlib_alloc;
     self->zst.zfree = zlib_free;
 
-    int err = deflate9Init2(&self->zst);
+    err = deflate9Init2(&self->zst);
+    if (err == Z_OK) {
+        self->is_initialised = 1;
+        compobject_mark_initialised(self);
+    }
+    RELEASE_LOCK(self);
+
     switch (err) {
         case Z_OK:
-            self->is_initialised = 1;
-            compobject_mark_initialised(self);
-            ret = 0;
-            break;
+            return 0;
         case Z_MEM_ERROR:
             PyErr_NoMemory();
-            break;
-        case Z_STREAM_ERROR:
+            return -1;
         default:
             PyErr_BadInternalCall();
-            break;
+            return -1;
     }
-
-done:
-    RELEASE_LOCK(self);
-    return ret;
 }
 
 PyDoc_STRVAR(Deflater_deflate_doc, "deflate()\n"
@@ -455,6 +550,9 @@ Deflater_deflate(compobject *self, PyObject *args, PyObject *kwargs) {
     Py_buffer data;
     PyObject *RetVal = NULL;
     int err;
+    int completed = 0;
+    uint32_t avail_out = 0;
+    stream_failure failure = {Z_OK, NULL, NULL};
     _BlocksOutputBuffer buffer = {.list = NULL};
 
     if (!PyArg_ParseTupleAndKeywords(args, kwargs,
@@ -478,8 +576,8 @@ Deflater_deflate(compobject *self, PyObject *args, PyObject *kwargs) {
     ACQUIRE_LOCK(self);
 
     if (!self->is_initialised) {
-        PyErr_SetString(PyExc_ValueError, "Deflater is not initialized or already flushed");
-        goto error;
+        record_failure(&failure, Z_STREAM_ERROR, "while compressing data", NULL);
+        goto done;
     }
 
     self->zst.next_in = data.buf;
@@ -493,7 +591,7 @@ Deflater_deflate(compobject *self, PyObject *args, PyObject *kwargs) {
         do {
             if (self->zst.avail_out == 0) {
                 if (OutputBuffer_Grow(&buffer, &self->zst.next_out, &self->zst.avail_out) < 0) {
-                    goto error;
+                    goto done;
                 }
             }
 
@@ -502,7 +600,8 @@ Deflater_deflate(compobject *self, PyObject *args, PyObject *kwargs) {
             Py_END_ALLOW_THREADS
 
             if (err == Z_STREAM_ERROR) {
-                goto error;
+                record_failure(&failure, err, "while compressing data", self->zst.msg);
+                goto done;
             }
 
         } while (self->zst.avail_out == 0);
@@ -510,17 +609,21 @@ Deflater_deflate(compobject *self, PyObject *args, PyObject *kwargs) {
 
     } while (ibuflen != 0);
 
-    RetVal = OutputBuffer_Finish(&buffer, self->zst.avail_out);
-    if (RetVal != NULL) {
-        goto success;
-    }
+    avail_out = self->zst.avail_out;
+    completed = 1;
 
-error:
-    OutputBuffer_OnError(&buffer);
-    RetVal = NULL;
- success:
+done:
     RELEASE_LOCK(self);
     PyBuffer_Release(&data);
+
+    if (completed) {
+        RetVal = OutputBuffer_Finish(&buffer, avail_out);
+    } else if (failure.err != Z_OK) {
+        set_inflate64_error(self, &failure);
+    }
+    if (RetVal == NULL) {
+        OutputBuffer_OnError(&buffer);
+    }
     return RetVal;
 }
 
@@ -532,6 +635,9 @@ static PyObject *
 Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
     static char *kwlist[] = {"mode", NULL};
     int err;
+    int completed = 0;
+    uint32_t avail_out = 0;
+    stream_failure failure = {Z_OK, NULL, NULL};
     int mode = Z_FINISH;
     PyObject *RetVal = NULL;
     _BlocksOutputBuffer buffer = {.list = NULL};
@@ -558,15 +664,14 @@ Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
     uint32_t init_avail_out = 0;
     if (OutputBuffer_InitAndGrow(&buffer, -1, &init_next_out, &init_avail_out) < 0) {
         OutputBuffer_OnError(&buffer);
-        PyErr_NoMemory();
         return NULL;
     }
 
     ACQUIRE_LOCK(self);
 
     if (!self->is_initialised) {
-        PyErr_SetString(PyExc_ValueError, "Deflater is not initialized or already flushed");
-        goto error;
+        record_failure(&failure, Z_STREAM_ERROR, "while flushing", NULL);
+        goto done;
     }
 
     self->zst.next_in = NULL;
@@ -577,8 +682,7 @@ Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
     do {
         if (self->zst.avail_out == 0) {
             if (OutputBuffer_Grow(&buffer, &self->zst.next_out, &self->zst.avail_out) < 0) {
-                PyErr_NoMemory();
-                goto error;
+                goto done;
             }
         }
         Py_BEGIN_ALLOW_THREADS
@@ -586,8 +690,8 @@ Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
         Py_END_ALLOW_THREADS
 
         if (err == Z_STREAM_ERROR) {
-            PyErr_Format(PyExc_RuntimeError, "deflater9 return an unexpected return code %d\n", err);
-            goto error;
+            record_failure(&failure, err, "while flushing", self->zst.msg);
+            goto done;
         }
     } while (self->zst.avail_out == 0);
 
@@ -595,27 +699,30 @@ Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
         err = deflate9End(&self->zst);
         compobject_set_eof(self, 1);
         if (err != Z_OK) {
-            PyErr_Format(PyExc_RuntimeError, "deflater9End return an unexpected return code %d\n", err);
-            goto error;
+            record_failure(&failure, err, "while finishing compression", self->zst.msg);
+            goto done;
         } else {
             self->is_initialised = 0;
         }
     } else if (err != Z_OK && err != Z_BUF_ERROR){
-        PyErr_Format(PyExc_RuntimeError, "Deflater.flush got unexpected return code %d\n", err);
-        goto error;
+        record_failure(&failure, err, "while flushing", self->zst.msg);
+        goto done;
     }
 
-    RetVal = OutputBuffer_Finish(&buffer, self->zst.avail_out);
-    if (RetVal != NULL) {
-        goto success;
-    }
+    avail_out = self->zst.avail_out;
+    completed = 1;
 
-error:
-    OutputBuffer_OnError(&buffer);
-    RetVal = NULL;
-
-success:
+done:
     RELEASE_LOCK(self);
+
+    if (completed) {
+        RetVal = OutputBuffer_Finish(&buffer, avail_out);
+    } else if (failure.err != Z_OK) {
+        set_inflate64_error(self, &failure);
+    }
+    if (RetVal == NULL) {
+        OutputBuffer_OnError(&buffer);
+    }
     return RetVal;
 }
 
@@ -658,7 +765,7 @@ PyDoc_STRVAR(Inflater_doc, "A Deflate64 inflater.\n\n"
 static int
 Inflater_init(compobject *self, PyObject *args, PyObject *kwargs)
 {
-    int ret = -1;
+    int err;
 
     if (compobject_has_been_initialised(self)) {
         PyErr_SetString(PyExc_RuntimeError, init_twice_msg);
@@ -666,35 +773,37 @@ Inflater_init(compobject *self, PyObject *args, PyObject *kwargs)
     }
 
     ACQUIRE_LOCK(self);
-    /* Only called once */
+    /* Only called once. Another thread may have won the race. */
     if (self->has_been_initialised) {
+        RELEASE_LOCK(self);
         PyErr_SetString(PyExc_RuntimeError, init_twice_msg);
-        goto done;
+        return -1;
     }
+
     self->zst.opaque = NULL;
     self->zst.zalloc = zlib_alloc;
     self->zst.zfree = zlib_free;
     self->zst.next_in = NULL;
     self->zst.avail_in = 0;
-    int err = inflate9Init2(&self->zst);
+
+    err = inflate9Init2(&self->zst);
+    if (err == Z_OK) {
+        self->is_initialised = 1;
+        compobject_mark_initialised(self);
+    }
+    RELEASE_LOCK(self);
+
     switch (err) {
         case Z_OK:
-            self->is_initialised = 1;
-            compobject_mark_initialised(self);
-            ret = 0;
-            break;
+            return 0;
         case Z_STREAM_ERROR:
         case Z_MEM_ERROR:
             PyErr_NoMemory();
-            break;
+            return -1;
         default:
             PyErr_BadInternalCall();
-            break;
+            return -1;
     }
-
-done:
-    RELEASE_LOCK(self);
-    return ret;
 }
 
 PyDoc_STRVAR(Inflater_inflate_doc, "inflate()\n"
@@ -710,6 +819,9 @@ Inflater_inflate(compobject *self,  PyObject *args, PyObject *kwargs) {
     _BlocksOutputBuffer buffer = {.list = NULL};
     Py_ssize_t ibuflen;
     int err = Z_OK;
+    int initialised;
+    int completed = 0;
+    uint32_t avail_out = 0;
 
     if (!PyArg_ParseTupleAndKeywords(args, kwargs,
                                      "y*|i:Inflater.inflate", kwlist,
@@ -725,6 +837,7 @@ Inflater_inflate(compobject *self,  PyObject *args, PyObject *kwargs) {
         max_length = -1;
     }
 
+    /* Allocate before taking the lock, as in Deflater_deflate(). */
     Byte FAR *init_next_out = NULL;
     uint32_t init_avail_out = 0;
     if (OutputBuffer_InitAndGrow(&buffer, max_length, &init_next_out, &init_avail_out) < 0) {
@@ -735,9 +848,9 @@ Inflater_inflate(compobject *self,  PyObject *args, PyObject *kwargs) {
 
     ACQUIRE_LOCK(self);
 
-    if (!self->is_initialised) {
-        PyErr_SetString(PyExc_ValueError, "Inflater is not initialized");
-        goto abort;
+    initialised = self->is_initialised;
+    if (!initialised) {
+        goto done;
     }
 
     self->zst.next_in = data.buf;
@@ -754,7 +867,7 @@ Inflater_inflate(compobject *self,  PyObject *args, PyObject *kwargs) {
                     goto save;
                 }
                 if (OutputBuffer_Grow(&buffer, &self->zst.next_out, &self->zst.avail_out) < 0) {
-                    goto abort;
+                    goto done;
                 }
             }
 
@@ -774,29 +887,34 @@ Inflater_inflate(compobject *self,  PyObject *args, PyObject *kwargs) {
     } while (err != Z_STREAM_END && ibuflen != 0);
 
 save:
-    if (save_unconsumed_input(self, &data, err) < 0)
-        goto abort;
-
+    if (save_unconsumed_input(self, &data, err) < 0) {
+        goto done;
+    }
     if (err == Z_STREAM_END) {
         compobject_set_eof(self, 1);
-    } else if (err != Z_OK && err != Z_BUF_ERROR) {
-        // Z_STREAM_ERROR (-2)
-        // Z_DATA_ERROR   (-3): case BAD
-        // Z_MEM_ERROR    (-4): case MEM
-        PyErr_Format(PyExc_ValueError, "while decompressing data: error code is %d", err);
-        goto abort;
     }
-    RetVal = OutputBuffer_Finish(&buffer, self->zst.avail_out);
-    if (RetVal != NULL) {
-        goto success;
-    }
+    avail_out = self->zst.avail_out;
+    completed = 1;
 
- abort:
-    OutputBuffer_OnError(&buffer);
-    RetVal = NULL;
- success:
+done:
     RELEASE_LOCK(self);
     PyBuffer_Release(&data);
+
+    if (!initialised) {
+        PyErr_SetString(PyExc_ValueError, "Inflater is not initialized");
+    } else if (completed) {
+        if (err == Z_OK || err == Z_BUF_ERROR || err == Z_STREAM_END) {
+            RetVal = OutputBuffer_Finish(&buffer, avail_out);
+        } else {
+            // Z_STREAM_ERROR (-2)
+            // Z_DATA_ERROR   (-3): case BAD
+            // Z_MEM_ERROR    (-4): case MEM
+            PyErr_Format(PyExc_ValueError, "while decompressing data: error code is %d", err);
+        }
+    }
+    if (RetVal == NULL) {
+        OutputBuffer_OnError(&buffer);
+    }
     return RetVal;
 }
 
@@ -931,11 +1049,23 @@ add_type_to_module(PyObject *module, const char *name,
     return 0;
 }
 
+PyDoc_STRVAR(Inflate64Error_doc,
+             "Raised when compression fails, such as using a Deflater after flush().\n\n"
+             "Corresponds to zlib.error. It is a subclass of RuntimeError.");
+
 static int
 _inflate64_exec(PyObject *module)
 {
     _inflate64_state *state = get_inflate64_state(module);
     if (state == NULL) {
+        return -1;
+    }
+    state->Inflate64Error = PyErr_NewExceptionWithDoc("inflate64.error", Inflate64Error_doc,
+                                                      PyExc_RuntimeError, NULL);
+    if (state->Inflate64Error == NULL) {
+        return -1;
+    }
+    if (PyObject_SetAttrString(module, "error", state->Inflate64Error) < 0) {
         return -1;
     }
     if (add_type_to_module(module,

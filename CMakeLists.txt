@@ -73,8 +73,8 @@ add_custom_target(
   BYPRODUCTS ${PY_EXT}
   COMMAND ${BUILD_EXT_PYTHON} setup.py build_ext ${BUILD_EXT_OPTION}
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  DEPENDS venv.stamp
   SOURCES ${_sources})
+add_dependencies(build_ext_by_setup create_venv)
 
 # ##################################################################################################
 # build ext by cmake
@@ -89,13 +89,15 @@ endif()
 add_custom_target(build_ext
                   BYPRODUCTS ${PY_EXT_INLINE}
                   COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:_inflate64> "${PY_SRC_DIR}"
-                  DEPENDS _inflate64 venv.stamp
                   )
+add_dependencies(build_ext _inflate64 create_venv)
 # ##################################################################################################
 # create virtualenv
+# file(CONFIGURE) only rewrites the file when its content changes,
+# so re-running cmake does not trigger a needless venv rebuild.
 file(
-        WRITE ${CMAKE_CURRENT_BINARY_DIR}/requirements.txt
-        "
+        CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/requirements.txt
+        CONTENT "
 coverage[toml]>=5.2
 hypothesis
 pytest>=6.0
@@ -109,12 +111,14 @@ if (WIN32)
 else()
   set(PIP_COMMAND ${VENV_PATH}/bin/pip)
 endif()
-add_custom_target(
-        venv.stamp
-        BYPRODUCTS venv.stamp
+set(VENV_STAMP ${CMAKE_CURRENT_BINARY_DIR}/venv.stamp)
+add_custom_command(
+        OUTPUT ${VENV_STAMP}
         COMMAND ${Python_EXECUTABLE} -m venv ${VENV_PATH}
-        COMMAND ${PIP_COMMAND} install -r ${CMAKE_BINARY_DIR}/requirements.txt
-        COMMAND ${CMAKE_COMMAND} -E touch venv.stamp)
+        COMMAND ${PIP_COMMAND} install -r ${CMAKE_CURRENT_BINARY_DIR}/requirements.txt
+        COMMAND ${CMAKE_COMMAND} -E touch ${VENV_STAMP}
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/requirements.txt)
+add_custom_target(create_venv DEPENDS ${VENV_STAMP})
 set(SRC_PATH "${CMAKE_SOURCE_DIR}/src")
 set(VPKG_PATH_A "${VENV_PATH}/lib/python${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}/site-packages/")
 set(VPKG_PATH_B "${VENV_PATH}/Lib/site-packages/")
@@ -158,7 +162,7 @@ int main(int argc, char **argv) {
 add_executable(pytest_runner ${CMAKE_CURRENT_BINARY_DIR}/pytest_runner.cpp)
 target_include_directories(pytest_runner PRIVATE ${Python_INCLUDE_DIRS})
 target_link_libraries(pytest_runner PRIVATE ${Python_LIBRARIES})
-add_dependencies(pytest_runner venv.stamp build_ext)
+add_dependencies(pytest_runner create_venv build_ext)
 
 # ##################################################################################################
 # make table utility
@@ -174,5 +178,5 @@ target_compile_definitions(makefixed9 PRIVATE -DGEN_TREES_H)
 add_custom_target(run_tox
         COMMAND  ${CMAKE_COMMAND} -E env VIRTUAL_ENV=${VENV_PATH} ${VENV_PATH}/bin/python -m tox
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-        DEPENDS venv.stamp
 )
+add_dependencies(run_tox create_venv)

@@ -7,14 +7,18 @@ inflate64
 .. image:: https://github.com/miurahr/inflate64/actions/workflows/run-tox-tests.yml/badge.svg?branch=main
     :target: https://github.com/miurahr/inflate64/actions/workflows/run-tox-tests.yml
 
-.. image:: https://ci.codeberg.org/api/badges/12505/status.svg
-    :target: https://ci.codeberg.org/repos/12505
 
 
 The ``inflate64`` is a python package to provide ``Deflater`` and ``Inflater`` class to compress and
 decompress with Enhanced Deflate compression algorithm.
 
 The project is in ``Production/Stable`` status.
+
+Requirements
+------------
+
+* CPython 3.11 or later. Binary wheels are provided for Python 3.11 to 3.15.
+
 
 How to use
 ----------
@@ -43,6 +47,17 @@ You can also compress data by instantiating ``Deflater`` class and call ``deflat
   compressor = inflate64.Deflater()
   compressed = compressor.deflate(data)
   compressed += compressor.flush()
+
+
+``Deflater`` raises ``inflate64.error``, a subclass of ``RuntimeError``, when compression fails,
+for example when it is used after ``flush()``. ``Inflater`` raises ``ValueError`` for invalid data.
+
+.. code-block:: python
+
+  try:
+      compressor.deflate(more_data)  # already flushed
+  except inflate64.error as e:
+      print(e)
 
 
 License

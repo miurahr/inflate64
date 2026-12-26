@@ -3,9 +3,9 @@ try:
 except ImportError: # for Python<3.8
     import importlib_metadata as metadata
 
-from ._inflate64 import Deflater, Inflater  # noqa
+from ._inflate64 import Deflater, Inflater, error  # noqa
 
-__all__ = ["Deflater", "Inflater"]
+__all__ = ["Deflater", "Inflater", "error"]
 
 __doc__ = """\
 Python library to inflate data, the API is similar to Python's bz2/lzma/zlib module.

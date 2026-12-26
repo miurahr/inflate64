@@ -7,10 +7,13 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+`v1.1.1`_
+=========
+
 * Accept literal-only dynamic blocks with no distance codes.
 
-v1.1.0_
-=======
+`v1.1.0`_
+=========
 
 * Fix silent data corruption: match lengths 259-261 read past ``length_code[]``
   in ``l_code()``, so 256-519 bytes were lost on decompression.
@@ -158,7 +161,8 @@ v0.1.1_
 * Support decompression/inflation
 
 .. History links
-.. _Unreleased: https://github.com/miurahr/inflate64/compare/v1.1.0...HEAD
+.. _Unreleased: https://github.com/miurahr/inflate64/compare/v1.1.1...HEAD
+.. _v1.1.1: https://github.com/miurahr/inflate64/compare/v1.1.0...v1.1.1
 .. _v1.1.0: https://github.com/miurahr/inflate64/compare/v1.0.4...v1.1.0
 .. _v1.0.4: https://github.com/miurahr/inflate64/compare/v1.0.3...v1.0.4
 .. _v1.0.3: https://github.com/miurahr/inflate64/compare/v1.0.2...v1.0.3

@@ -194,6 +194,39 @@ typedef struct {
 
 static _inflate64_state static_state;
 
+/* Set inflate64.error, with the same message format as zlib.error. */
+static void
+set_inflate64_error(z_stream *zst, int err, const char *msg)
+{
+    /* The module state may already be cleared while an object is still alive. */
+    PyObject *type = static_state.Inflate64Error;
+    const char *zmsg = zst->msg;
+
+    if (type == NULL) {
+        type = PyExc_RuntimeError;
+    }
+    if (zmsg == NULL) {
+        switch (err) {
+            case Z_BUF_ERROR:
+                zmsg = "incomplete or truncated stream";
+                break;
+            case Z_STREAM_ERROR:
+                zmsg = "inconsistent stream state";
+                break;
+            case Z_DATA_ERROR:
+                zmsg = "invalid input data";
+                break;
+            default:
+                break;
+        }
+    }
+    if (zmsg == NULL) {
+        PyErr_Format(type, "Error %d %s", err, msg);
+    } else {
+        PyErr_Format(type, "Error %d %s: %.200s", err, msg, zmsg);
+    }
+}
+
 static compobject *
 newcompobject(PyTypeObject *type)
 {
@@ -417,7 +450,7 @@ Deflater_deflate(compobject *self, PyObject *args, PyObject *kwargs) {
             Py_END_ALLOW_THREADS
 
             if (err == Z_STREAM_ERROR) {
-                PyErr_Format(PyExc_RuntimeError, "deflater9 return an unexpected return code %d\n", err);
+                set_inflate64_error(&self->zst, err, "while compressing data");
                 goto error;
             }
 
@@ -489,7 +522,7 @@ Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
         Py_END_ALLOW_THREADS
 
         if (err == Z_STREAM_ERROR) {
-            PyErr_Format(PyExc_RuntimeError, "deflater9 return an unexpected return code %d\n", err);
+            set_inflate64_error(&self->zst, err, "while flushing");
             goto error;
         }
     } while (self->zst.avail_out == 0);
@@ -498,13 +531,13 @@ Deflater_flush(compobject *self, PyObject *args, PyObject *kwargs) {
         err = deflate9End(&self->zst);
         self->eof = 1;
         if (err != Z_OK) {
-            PyErr_Format(PyExc_RuntimeError, "deflater9End return an unexpected return code %d\n", err);
+            set_inflate64_error(&self->zst, err, "while finishing compression");
             goto error;
         } else {
             self->is_initialised = 0;
         }
     } else if (err != Z_OK && err != Z_BUF_ERROR){
-        PyErr_Format(PyExc_RuntimeError, "Deflater.flush got unexpected return code %d\n", err);
+        set_inflate64_error(&self->zst, err, "while flushing");
         goto error;
     }
 
@@ -795,12 +828,37 @@ add_type_to_module(PyObject *module, const char *name,
     return 0;
 }
 
+PyDoc_STRVAR(Inflate64Error_doc,
+             "Raised when compression fails, such as using a Deflater after flush().\n\n"
+             "Corresponds to zlib.error. It is a subclass of RuntimeError.");
+
+static int
+add_error_to_module(PyObject *module)
+{
+    PyObject *error = PyErr_NewExceptionWithDoc("inflate64.error", Inflate64Error_doc,
+                                                PyExc_RuntimeError, NULL);
+    if (error == NULL) {
+        return -1;
+    }
+    Py_INCREF(error);
+    if (PyModule_AddObject(module, "error", error) < 0) {
+        Py_DECREF(error);
+        Py_DECREF(error);
+        return -1;
+    }
+    static_state.Inflate64Error = error;
+    return 0;
+}
+
 PyMODINIT_FUNC
 PyInit__inflate64(void) {
     PyObject *module;
 
     module = PyModule_Create(&_inflate64module);
     if (!module) {
+        goto error;
+    }
+    if (add_error_to_module(module) < 0) {
         goto error;
     }
     if (add_type_to_module(module,

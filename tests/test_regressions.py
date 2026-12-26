@@ -3,6 +3,7 @@ import random
 import subprocess
 import sys
 import tracemalloc
+import zlib
 
 import pytest
 
@@ -73,13 +74,41 @@ def test_dealloc_uninitialised_sets_no_exception(cls):
     _run_isolated(f"o = inflate64.{cls}.__new__(inflate64.{cls})\ndel o")
 
 
-def test_deflate_after_flush_raises():
-    """deflate() returned NULL without setting an exception (SystemError)."""
+@pytest.mark.parametrize("data", [b"y", b""])
+def test_deflate_after_flush_raises(data):
+    """deflate() returned NULL without setting an exception (SystemError).
+    It now fails in the same way as zlib."""
     deflater = inflate64.Deflater()
     deflater.deflate(b"x")
     deflater.flush()
-    with pytest.raises(RuntimeError):
-        deflater.deflate(b"y")
+    reference = zlib.compressobj(wbits=-15)
+    reference.compress(b"x")
+    reference.flush()
+    with pytest.raises(zlib.error) as expected:
+        reference.compress(data)
+    with pytest.raises(inflate64.error) as actual:
+        deflater.deflate(data)
+    assert str(actual.value) == str(expected.value)
+
+
+def test_flush_after_flush_raises():
+    deflater = inflate64.Deflater()
+    deflater.flush()
+    reference = zlib.compressobj(wbits=-15)
+    reference.flush()
+    with pytest.raises(zlib.error) as expected:
+        reference.flush()
+    with pytest.raises(inflate64.error) as actual:
+        deflater.flush()
+    assert str(actual.value) == str(expected.value)
+    # flushing with Z_NO_FLUSH is a no-op, even on a finished stream
+    assert deflater.flush(zlib.Z_NO_FLUSH) == reference.flush(zlib.Z_NO_FLUSH) == b""
+
+
+def test_error_type():
+    """Existing code that catches RuntimeError must keep working."""
+    assert issubclass(inflate64.error, RuntimeError)
+    assert f"{inflate64.error.__module__}.{inflate64.error.__qualname__}" == "inflate64.error"
 
 
 def test_unused_data_is_freed():

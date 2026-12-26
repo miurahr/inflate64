@@ -16,7 +16,11 @@ All notable changes to this project will be documented in this file.
   surfaced in unrelated code.
 * ``inflate()`` now takes the lock before touching the stream, and no longer
   releases a lock it does not hold when the first output allocation fails.
-* ``deflate()`` after ``flush()`` raises ``RuntimeError`` instead of ``SystemError``.
+* Add the ``inflate64.error`` exception, which corresponds to ``zlib.error``.
+  It is a subclass of ``RuntimeError``.
+* ``deflate()`` after ``flush()`` raises ``inflate64.error`` instead of ``SystemError``.
+  A second ``flush()`` raises ``inflate64.error`` instead of a plain ``RuntimeError``.
+  The messages are the same as those of ``zlib``.
 * ``Deflater.__init__`` marks the stream initialised only when initialisation succeeds.
 * Module state kept the ``Deflater`` type in the ``Inflater`` slot.
 * Fix signed integer overflow (undefined behaviour) in ``send_bits()`` for 16-bit extra bits.

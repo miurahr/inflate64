@@ -7,7 +7,9 @@ Supported Versions
 +---------+--------------------+
 | Version | Status             |
 +=========+====================+
-| 1.1.x   | Production/Stable  |
+| 1.2.x   | Production/Stable  |
++---------+--------------------+
+| 1.1.x   | Security fix only  |
 +---------+--------------------+
 | < 1.1   | not supported      |
 +---------+--------------------+

@@ -16,10 +16,11 @@ testdata_path = pathlib.Path(os.path.dirname(__file__)).joinpath("data")
 srcdata = testdata_path.joinpath("src.zip")
 
 
+@pytest.mark.skipif(
+    sysconfig.get_config_var("Py_GIL_DISABLED") != 1,
+    reason="Not a free-threaded Python build",
+)
 def test_freethreading_gil_remains_disabled_on_import():
-    if sysconfig.get_config_var("Py_GIL_DISABLED") != 1:
-        pytest.skip("Not a free-threaded Python build")
-
     pkg_root = str(pathlib.Path(inflate64.__file__).resolve().parent.parent)
     env = os.environ.copy()
     env.pop("PYTHON_GIL", None)
@@ -100,10 +101,11 @@ def test_module_instance_cycle_is_collected():
     assert proc.returncode == 0, msg
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 14),
+    reason="concurrent.interpreters requires Python 3.14+",
+)
 def test_per_interpreter_gil_subinterpreter():
-    if sys.version_info < (3, 14):
-        pytest.skip("concurrent.interpreters requires Python 3.14+")
-
     import concurrent.interpreters as interpreters
 
     pkg_root = str(pathlib.Path(inflate64.__file__).resolve().parent.parent)
